@@ -1,9 +1,14 @@
 must = _{ SOI ~ "\n"* ~ (comment ~ "\n"+)* ~ (task ~ "\n"+ ~ (comment ~ "\n"+)*)* ~ task? ~ EOI }
-task = { target ~ ":" ~ dependent* ~ comment? ~ ("\n" ~ steps)? }
+task = { target ~ ":" ~ &(" " | "\t" | "#" | NEWLINE | EOI) ~ dependent* ~ comment? ~ ("\n" ~ steps)? }
 steps = _{ step ~ (NEWLINE ~ step)* }
 step = _{ ("\t" | " ")+ ~ action ~ comment? }
-dependent = { " " ~ target ~ comment? }
+dependent = { " "+ ~ target ~ comment? }
 action = { (escaped_newline | (!("#" | NEWLINE) ~ ANY))+ }
 escaped_newline = { "\\" ~ NEWLINE }
-target = { (ASCII_ALPHANUMERIC | "/" | "_" | "-")+ }
+target = { plugin_target | plain_target }
+plugin_target = _{ scheme ~ "://" ~ resource }
+scheme = _{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "+" | "-" | ".")* }
+resource = _{ (resource_colon | (!(" " | "\t" | "#" | NEWLINE | ":") ~ ANY))+ }
+resource_colon = _{ ":" ~ !(" " | "\t" | "#" | NEWLINE | EOI) }
+plain_target = _{ (ASCII_ALPHANUMERIC | "/" | "_" | "-" | ".")+ }
 comment = _{ " "? ~ "#" ~ (!NEWLINE ~ ANY)* }
