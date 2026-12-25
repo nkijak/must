@@ -1,27 +1,52 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {
+            chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+        _ => false,
+    }
+}
+
 /// Parse a target string as a `<scheme>://<resource>` plugin URI.
 /// Returns `None` for plain file or phony targets.
 pub fn parse_plugin_uri(target: &str) -> Option<(&str, &str)> {
     let (scheme, resource) = target.split_once("://")?;
-    if scheme.is_empty() || resource.is_empty() {
-        return None;
-    }
-
-    let mut chars = scheme.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_alphabetic() {
-        return None;
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+    if resource.is_empty() || !is_valid_scheme(scheme) {
         return None;
     }
 
     Some((scheme, resource))
+}
+
+fn config_plugins_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|base| base.join("must").join("plugins"))
+}
+
+fn plugin_search_dirs(
+    cwd: &Path,
+    config_plugins_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs = vec![cwd.join(".must").join("plugins")];
+    if let Some(dir) = config_plugins_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(paths) = path_env {
+        dirs.extend(std::env::split_paths(paths));
+    }
+    dirs
 }
 
 /// Resolve the plugin executable `must-<scheme>` in priority order:
@@ -29,19 +54,9 @@ pub fn parse_plugin_uri(target: &str) -> Option<(&str, &str)> {
 /// 2. `$XDG_CONFIG_HOME/must/plugins/must-<scheme>` (or `$HOME/.config/must/plugins/must-<scheme>`)
 /// 3. Directories listed in `$PATH`
 pub fn find_plugin(scheme: &str, cwd: &Path) -> Option<PathBuf> {
-    let config_plugins_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|base| base.join("must").join("plugins"));
-
+    let cfg = config_plugins_dir();
     let path_env = std::env::var_os("PATH");
-    find_plugin_in(
-        scheme,
-        cwd,
-        config_plugins_dir.as_deref(),
-        path_env.as_deref(),
-    )
+    find_plugin_in(scheme, cwd, cfg.as_deref(), path_env.as_deref())
 }
 
 pub fn find_plugin_in(
@@ -52,28 +67,56 @@ pub fn find_plugin_in(
 ) -> Option<PathBuf> {
     let bin_name = format!("must-{}{}", scheme, std::env::consts::EXE_SUFFIX);
 
-    let local_candidate = cwd.join(".must").join("plugins").join(&bin_name);
-    if is_executable(&local_candidate) {
-        return Some(local_candidate);
-    }
-
-    if let Some(dir) = config_plugins_dir {
-        let user_candidate = dir.join(&bin_name);
-        if is_executable(&user_candidate) {
-            return Some(user_candidate);
-        }
-    }
-
-    if let Some(paths) = path_env {
-        for dir in std::env::split_paths(paths) {
-            let candidate = dir.join(&bin_name);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
+    for dir in plugin_search_dirs(cwd, config_plugins_dir, path_env) {
+        let candidate = dir.join(&bin_name);
+        if is_executable(&candidate) {
+            return Some(candidate);
         }
     }
 
     None
+}
+
+/// Discover all executable `must-<scheme>` plugins visible across the search directories.
+/// When the same scheme exists in multiple directories, the highest-priority path wins.
+pub fn list_plugins(cwd: &Path) -> BTreeMap<String, PathBuf> {
+    let cfg = config_plugins_dir();
+    let path_env = std::env::var_os("PATH");
+    list_plugins_in(cwd, cfg.as_deref(), path_env.as_deref())
+}
+
+pub fn list_plugins_in(
+    cwd: &Path,
+    config_plugins_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> BTreeMap<String, PathBuf> {
+    let mut plugins = BTreeMap::new();
+
+    for dir in plugin_search_dirs(cwd, config_plugins_dir, path_env) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix("must-") else {
+                continue;
+            };
+            let Some(scheme) = rest.strip_suffix(std::env::consts::EXE_SUFFIX) else {
+                continue;
+            };
+            if !is_valid_scheme(scheme) {
+                continue;
+            }
+            let path = entry.path();
+            if is_executable(&path) {
+                plugins.entry(scheme.to_string()).or_insert(path);
+            }
+        }
+    }
+
+    plugins
 }
 
 #[cfg(unix)]

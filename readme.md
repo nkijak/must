@@ -52,6 +52,11 @@ list **real** targets
 must -t
 ```
 
+list seen plugins and their paths (plus any missing schemes referenced in the mustfile)
+```
+must -p
+```
+
 use specific file as grouped argument
 ```
 must docker/run  # looks for docker.must and runs "run" task

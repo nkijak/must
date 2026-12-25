@@ -133,6 +133,43 @@ fn build_task(taskentries: Pairs<Rule>) -> Task {
     task
 }
 
+fn find_mustfile() -> Option<&'static str> {
+    if path::Path::new("mustfile").exists() {
+        Some("mustfile")
+    } else if path::Path::new("Makefile").exists() {
+        Some("Makefile")
+    } else if path::Path::new("makefile").exists() {
+        Some("makefile")
+    } else {
+        None
+    }
+}
+
+fn parse_tasks(mustfile: Pairs<Rule>) -> Vec<Task> {
+    mustfile
+        .map_while(|entry| match entry.as_rule() {
+            Rule::task => Some(build_task(entry.into_inner())),
+            Rule::EOI => None,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn collect_referenced_schemes(tasks: &[Task]) -> std::collections::BTreeSet<String> {
+    let mut schemes = std::collections::BTreeSet::new();
+    for task in tasks {
+        if let Some((scheme, _)) = plugin::parse_plugin_uri(&task.target) {
+            schemes.insert(scheme.to_string());
+        }
+        for dep in &task._deps {
+            if let Some((scheme, _)) = plugin::parse_plugin_uri(dep) {
+                schemes.insert(scheme.to_string());
+            }
+        }
+    }
+    schemes
+}
+
 /// .
 ///
 /// # Panics
@@ -141,16 +178,33 @@ fn build_task(taskentries: Pairs<Rule>) -> Task {
 fn main() {
     let args = cli::Args::parse();
 
+    if args.plugins {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+        let mut entries: std::collections::BTreeMap<String, String> = plugin::list_plugins(&cwd)
+            .into_iter()
+            .map(|(scheme, path)| (scheme, path.display().to_string()))
+            .collect();
 
-    let filename: String = (if path::Path::new("mustfile").exists() {
-        "mustfile"
-    } else if path::Path::new("Makefile").exists() {
-        "Makefile"
-    } else if path::Path::new("makefile").exists() {
-        "makefile"
-    } else {
-        panic!("no mustfile, Makefile, or makefile");
-    }).into();
+        if let Some(filename) = find_mustfile() {
+            if let Ok(unparsed) = fs::read_to_string(filename) {
+                if let Ok(parsed) = Pestfile::parse(Rule::must, &unparsed) {
+                    let tasks = parse_tasks(parsed);
+                    for scheme in collect_referenced_schemes(&tasks) {
+                        entries
+                            .entry(scheme)
+                            .or_insert_with(|| "not found".to_string());
+                    }
+                }
+            }
+        }
+
+        for (scheme, path) in entries {
+            println!("{}: {}", scheme, path);
+        }
+        return;
+    }
+
+    let filename = find_mustfile().expect("no mustfile, Makefile, or makefile");
     let unparsedfile = fs::read_to_string(filename).expect("couldnt read");
     let mustfile = Pestfile::parse(Rule::must, &unparsedfile)
         .expect("unsucessful parse");
@@ -165,16 +219,7 @@ fn main() {
             }
         }
     } else {
-        let tasks: Vec<Task> = mustfile.map_while(|entry| -> Option<Task> {
-            match entry.as_rule() {
-                Rule::task => {
-                    let task = entry.into_inner();
-                    Some(build_task(task))
-                },
-                Rule::EOI => None,
-                _ => unreachable!()
-            }
-        }).collect();
+        let tasks = parse_tasks(mustfile);
 
         let task = match &args.command {
             Some(command) => tasks.iter().find(|t| &t.target == command),
@@ -686,5 +731,64 @@ oci://ghcr.io/nkijak/myapp:v1: docker://myapp:latest
         let dir_ts = plugin::path_timestamp(&dir).unwrap().unwrap();
         assert!(new_ts >= old_ts);
         assert_eq!(dir_ts, new_ts);
+    }
+
+    #[test]
+    fn lists_plugins_in_priority_order_and_skips_invalid_entries() {
+        let tmp = TempDir::new("listplugins");
+        let cwd = tmp.path().join("repo");
+        let cfg = tmp.path().join("cfg");
+        let path_dir = tmp.path().join("bin");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+
+        // Repo-local overrides config and PATH
+        let local_docker = cwd.join(".must/plugins/must-docker");
+        write_executable(&local_docker, "#!/bin/sh\n");
+        write_executable(&cfg.join("must-docker"), "#!/bin/sh\n");
+        write_executable(&path_dir.join("must-docker"), "#!/bin/sh\n");
+
+        // Config overrides PATH
+        let cfg_s3 = cfg.join("must-s3");
+        write_executable(&cfg_s3, "#!/bin/sh\n");
+        write_executable(&path_dir.join("must-s3"), "#!/bin/sh\n");
+
+        // Only on PATH
+        let path_oci = path_dir.join("must-oci");
+        write_executable(&path_oci, "#!/bin/sh\n");
+
+        // Ignored entries: non-executable, directory, empty scheme, invalid scheme, wrong prefix
+        fs::write(path_dir.join("must-noexec"), "#!/bin/sh\n").unwrap();
+        fs::create_dir_all(path_dir.join("must-adir")).unwrap();
+        write_executable(&path_dir.join("must-"), "#!/bin/sh\n");
+        write_executable(&path_dir.join("must-1bad"), "#!/bin/sh\n");
+        write_executable(&path_dir.join("other-tool"), "#!/bin/sh\n");
+
+        let found = plugin::list_plugins_in(&cwd, Some(&cfg), Some(path_dir.as_os_str()));
+        let entries: Vec<(&str, &Path)> = found
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_path()))
+            .collect();
+
+        assert_eq!(
+            entries,
+            vec![
+                ("docker", local_docker.as_path()),
+                ("oci", path_oci.as_path()),
+                ("s3", cfg_s3.as_path()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collects_unique_referenced_schemes_from_targets_and_deps() {
+        let testfile =
+            fs::read_to_string("tests/fixtures/plugins.must").expect("couldnt find test file");
+        let parsed = Pestfile::parse(Rule::must, &testfile).expect("unsuccessful parse");
+        let tasks = parse_tasks(parsed);
+
+        let schemes: Vec<String> = collect_referenced_schemes(&tasks).into_iter().collect();
+        assert_eq!(schemes, vec!["docker".to_string(), "oci".to_string()]);
     }
 }
