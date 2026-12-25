@@ -57,12 +57,15 @@ fn cli_plugins_flag_lists_discovered_and_missing_plugins() {
 
     let local_docker = cwd.join(".must/plugins/must-docker");
     write_executable(&local_docker, "#!/bin/sh\n");
+    let path_docker = bin.join("must-docker");
+    write_executable(&path_docker, "#!/bin/sh\n");
     let path_s3 = bin.join("must-s3");
     write_executable(&path_s3, "#!/bin/sh\n");
 
     let must_bin = env!("CARGO_BIN_EXE_must");
+    let cfg_plugins = cfg.join("must/plugins");
 
-    // Works without a mustfile
+    // Works without a mustfile, listing empty search dirs and shadowed plugins
     let output = Command::new(must_bin)
         .arg("-p")
         .current_dir(&cwd)
@@ -75,8 +78,10 @@ fn cli_plugins_flag_lists_discovered_and_missing_plugins() {
     assert_eq!(
         stdout,
         format!(
-            "docker: {}\ns3: {}\n",
+            "docker: {}\nno plugins found {}\ndocker: {} (shadowed)\ns3: {}\n",
             local_docker.display(),
+            cfg_plugins.display(),
+            path_docker.display(),
             path_s3.display()
         )
     );
@@ -99,9 +104,35 @@ fn cli_plugins_flag_lists_discovered_and_missing_plugins() {
     assert_eq!(
         stdout,
         format!(
-            "docker: {}\noci: not found\ns3: {}\n",
+            "docker: {}\nno plugins found {}\ndocker: {} (shadowed)\ns3: {}\noci: not found\n",
             local_docker.display(),
+            cfg_plugins.display(),
+            path_docker.display(),
             path_s3.display()
+        )
+    );
+
+    // Empty environment prints "no plugins found <path>" for every search location
+    let empty_cwd = tmp.path().join("empty_repo");
+    let empty_bin = tmp.path().join("empty_bin");
+    fs::create_dir_all(&empty_cwd).unwrap();
+    fs::create_dir_all(&empty_bin).unwrap();
+    let output = Command::new(must_bin)
+        .arg("-p")
+        .current_dir(&empty_cwd)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("PATH", &empty_bin)
+        .output()
+        .expect("failed to run must -p in empty env");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        format!(
+            "no plugins found {}\nno plugins found {}\nno plugins found {}\n",
+            empty_cwd.join(".must/plugins").display(),
+            cfg_plugins.display(),
+            empty_bin.display()
         )
     );
 }

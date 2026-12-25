@@ -77,45 +77,72 @@ pub fn find_plugin_in(
     None
 }
 
-/// Discover all executable `must-<scheme>` plugins visible across the search directories.
-/// When the same scheme exists in multiple directories, the highest-priority path wins.
-pub fn list_plugins(cwd: &Path) -> BTreeMap<String, PathBuf> {
-    let cfg = config_plugins_dir();
-    let path_env = std::env::var_os("PATH");
-    list_plugins_in(cwd, cfg.as_deref(), path_env.as_deref())
+/// Result of scanning a single plugin search directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDirScan {
+    pub dir: PathBuf,
+    /// Executable `must-<scheme>` plugins found in this directory, sorted by scheme.
+    pub plugins: Vec<(String, PathBuf)>,
 }
 
+/// Scan every plugin search directory in priority order.
+pub fn scan_plugin_dirs(cwd: &Path) -> Vec<PluginDirScan> {
+    let cfg = config_plugins_dir();
+    let path_env = std::env::var_os("PATH");
+    scan_plugin_dirs_in(cwd, cfg.as_deref(), path_env.as_deref())
+}
+
+pub fn scan_plugin_dirs_in(
+    cwd: &Path,
+    config_plugins_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Vec<PluginDirScan> {
+    plugin_search_dirs(cwd, config_plugins_dir, path_env)
+        .into_iter()
+        .map(|dir| {
+            let mut found = BTreeMap::new();
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let Ok(name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    let Some(rest) = name.strip_prefix("must-") else {
+                        continue;
+                    };
+                    let Some(scheme) = rest.strip_suffix(std::env::consts::EXE_SUFFIX) else {
+                        continue;
+                    };
+                    if !is_valid_scheme(scheme) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if is_executable(&path) {
+                        found.insert(scheme.to_string(), path);
+                    }
+                }
+            }
+            PluginDirScan {
+                dir,
+                plugins: found.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+/// Discover all executable `must-<scheme>` plugins visible across the search directories.
+/// When the same scheme exists in multiple directories, the highest-priority path wins.
+#[cfg(test)]
 pub fn list_plugins_in(
     cwd: &Path,
     config_plugins_dir: Option<&Path>,
     path_env: Option<&OsStr>,
 ) -> BTreeMap<String, PathBuf> {
     let mut plugins = BTreeMap::new();
-
-    for dir in plugin_search_dirs(cwd, config_plugins_dir, path_env) {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Some(rest) = name.strip_prefix("must-") else {
-                continue;
-            };
-            let Some(scheme) = rest.strip_suffix(std::env::consts::EXE_SUFFIX) else {
-                continue;
-            };
-            if !is_valid_scheme(scheme) {
-                continue;
-            }
-            let path = entry.path();
-            if is_executable(&path) {
-                plugins.entry(scheme.to_string()).or_insert(path);
-            }
+    for scan in scan_plugin_dirs_in(cwd, config_plugins_dir, path_env) {
+        for (scheme, path) in scan.plugins {
+            plugins.entry(scheme).or_insert(path);
         }
     }
-
     plugins
 }
 

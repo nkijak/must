@@ -52,7 +52,7 @@ list **real** targets
 must -t
 ```
 
-list seen plugins and their paths (plus any missing schemes referenced in the mustfile)
+list seen plugins and their paths (reporting `no plugins found <path>` for empty search directories, shadowed duplicates, and missing schemes referenced in the mustfile)
 ```
 must -p
 ```

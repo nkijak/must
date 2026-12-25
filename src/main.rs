@@ -180,27 +180,35 @@ fn main() {
 
     if args.plugins {
         let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-        let mut entries: std::collections::BTreeMap<String, String> = plugin::list_plugins(&cwd)
-            .into_iter()
-            .map(|(scheme, path)| (scheme, path.display().to_string()))
-            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+
+        for scan in plugin::scan_plugin_dirs(&cwd) {
+            if scan.plugins.is_empty() {
+                println!("no plugins found {}", scan.dir.display());
+            } else {
+                for (scheme, path) in scan.plugins {
+                    if seen.insert(scheme.clone()) {
+                        println!("{}: {}", scheme, path.display());
+                    } else {
+                        println!("{}: {} (shadowed)", scheme, path.display());
+                    }
+                }
+            }
+        }
 
         if let Some(filename) = find_mustfile() {
             if let Ok(unparsed) = fs::read_to_string(filename) {
                 if let Ok(parsed) = Pestfile::parse(Rule::must, &unparsed) {
                     let tasks = parse_tasks(parsed);
                     for scheme in collect_referenced_schemes(&tasks) {
-                        entries
-                            .entry(scheme)
-                            .or_insert_with(|| "not found".to_string());
+                        if !seen.contains(&scheme) {
+                            println!("{}: not found", scheme);
+                        }
                     }
                 }
             }
         }
 
-        for (scheme, path) in entries {
-            println!("{}: {}", scheme, path);
-        }
         return;
     }
 
