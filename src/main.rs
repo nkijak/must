@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn executes_dependencies_in_order() {
         let testfile = fs::read_to_string("tests/fixtures/dependencies.must").expect("couldnt find test file");
-        let mut file = Pestfile::parse(Rule::must, &testfile)
+        let file = Pestfile::parse(Rule::must, &testfile)
             .expect("unsuccessful parse");
 
         let tasks: Vec<Task> = file.map_while(|entry| -> Option<Task> {
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn parses_comments() {
         let testfile = fs::read_to_string("tests/fixtures/comments.must").expect("couldnt find test file");
-        let mut file = Pestfile::parse(Rule::must, &testfile)
+        let file = Pestfile::parse(Rule::must, &testfile)
             .expect("unsuccessful parse");
 
         let tasks: Vec<Task> = file.map_while(|entry| -> Option<Task> {
