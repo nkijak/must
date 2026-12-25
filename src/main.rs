@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::process::Command;
 use std::io::{self, Write};
 use clap::Parser as ClapParser;
@@ -18,12 +19,11 @@ mod plugin;
 #[grammar = "mustfile.pest"]
 pub struct Pestfile;
 
-#[derive(Debug,Default,Clone)]
+#[derive(Debug, Default, Clone)]
 struct Task {
     target: String,
-    _deps: Vec<String>,
-    dependencies: Vec<Box<Task>>,
-    steps: Vec<String>
+    deps: Vec<String>,
+    steps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,44 +32,176 @@ struct ExecutionOutcome {
     timestamp: Option<SystemTime>,
 }
 
-fn execute_task(task: Task, all_tasks: &Vec<Task>) -> Result<(), String> {
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("Failed to determine current directory: {}", e))?;
-    execute_task_in(task, all_tasks, &cwd).map(|_| ())
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlanDep {
+    Task(usize),
+    External(String),
 }
 
-fn execute_task_in(
-    task: Task,
-    all_tasks: &[Task],
-    cwd: &Path,
-) -> Result<ExecutionOutcome, String> {
-    let mut max_dep_ts: Option<SystemTime> = None;
-    let mut any_phony_dep_ran = false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunPlan {
+    /// Task indices in deduplicated, left-to-right depth-first post-order.
+    order: Vec<usize>,
+    /// Resolved dependencies for each task index in `order`.
+    deps_by_task: HashMap<usize, Vec<PlanDep>>,
+}
 
-    // First execute or inspect all dependencies
-    for dep_name in &task._deps {
-        if let Some(dep_task) = all_tasks.iter().find(|t| &t.target == dep_name) {
-            println!("Checking dependency: {}", dep_name);
-            let outcome = execute_task_in(dep_task.clone(), all_tasks, cwd)?;
-            if outcome.ran && outcome.timestamp.is_none() {
-                any_phony_dep_ran = true;
-            }
-            if let Some(ts) = outcome.timestamp {
-                max_dep_ts = Some(match max_dep_ts {
-                    Some(current) if current >= ts => current,
-                    _ => ts,
-                });
-            }
-        } else if let Some(ts) = plugin::resolve_timestamp(dep_name, cwd)? {
-            max_dep_ts = Some(match max_dep_ts {
-                Some(current) if current >= ts => current,
-                _ => ts,
-            });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
+}
+
+fn build_run_plan(root_idx: usize, all_tasks: &[Task]) -> Result<RunPlan, String> {
+    // First rule wins, matching existing lookup behavior.
+    let mut index_by_target: HashMap<&str, usize> = HashMap::new();
+    for (idx, task) in all_tasks.iter().enumerate() {
+        index_by_target.entry(task.target.as_str()).or_insert(idx);
+    }
+
+    let mut states: HashMap<usize, VisitState> = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
+    let mut deps_by_task: HashMap<usize, Vec<PlanDep>> = HashMap::new();
+
+    visit_task(
+        root_idx,
+        all_tasks,
+        &index_by_target,
+        &mut states,
+        &mut stack,
+        &mut order,
+        &mut deps_by_task,
+    )?;
+
+    Ok(RunPlan {
+        order,
+        deps_by_task,
+    })
+}
+
+fn visit_task(
+    idx: usize,
+    all_tasks: &[Task],
+    index_by_target: &HashMap<&str, usize>,
+    states: &mut HashMap<usize, VisitState>,
+    stack: &mut Vec<usize>,
+    order: &mut Vec<usize>,
+    deps_by_task: &mut HashMap<usize, Vec<PlanDep>>,
+) -> Result<(), String> {
+    match states.get(&idx) {
+        Some(VisitState::Visited) => return Ok(()),
+        Some(VisitState::Visiting) => {
+            let start = stack.iter().position(|&id| id == idx).unwrap_or(0);
+            let mut cycle: Vec<&str> = stack[start..]
+                .iter()
+                .map(|&id| all_tasks[id].target.as_str())
+                .collect();
+            cycle.push(all_tasks[idx].target.as_str());
+            return Err(format!("Circular dependency detected: {}", cycle.join(" -> ")));
+        }
+        None => {}
+    }
+
+    states.insert(idx, VisitState::Visiting);
+    stack.push(idx);
+
+    let mut resolved_deps = Vec::with_capacity(all_tasks[idx].deps.len());
+    for dep_name in &all_tasks[idx].deps {
+        if let Some(&dep_idx) = index_by_target.get(dep_name.as_str()) {
+            resolved_deps.push(PlanDep::Task(dep_idx));
+            visit_task(
+                dep_idx,
+                all_tasks,
+                index_by_target,
+                states,
+                stack,
+                order,
+                deps_by_task,
+            )?;
         } else {
-            return Err(format!("Dependency '{}' not found", dep_name));
+            resolved_deps.push(PlanDep::External(dep_name.clone()));
         }
     }
 
+    deps_by_task.insert(idx, resolved_deps);
+    stack.pop();
+    states.insert(idx, VisitState::Visited);
+    order.push(idx);
+
+    Ok(())
+}
+
+fn execute_task(target: &str, all_tasks: &[Task]) -> Result<(), String> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("Failed to determine current directory: {}", e))?;
+    execute_task_in(target, all_tasks, &cwd).map(|_| ())
+}
+
+fn execute_task_in(
+    target: &str,
+    all_tasks: &[Task],
+    cwd: &Path,
+) -> Result<ExecutionOutcome, String> {
+    let root_idx = all_tasks
+        .iter()
+        .position(|t| t.target == target)
+        .ok_or_else(|| format!("Target '{}' not found", target))?;
+
+    let plan = build_run_plan(root_idx, all_tasks)?;
+    let mut outcomes: HashMap<usize, ExecutionOutcome> = HashMap::new();
+
+    for &idx in &plan.order {
+        let task = &all_tasks[idx];
+        if idx != root_idx {
+            println!("Checking dependency: {}", task.target);
+        }
+
+        let mut max_dep_ts: Option<SystemTime> = None;
+        let mut any_phony_dep_ran = false;
+
+        if let Some(deps) = plan.deps_by_task.get(&idx) {
+            for dep in deps {
+                match dep {
+                    PlanDep::Task(dep_idx) => {
+                        let outcome = outcomes[dep_idx];
+                        if outcome.ran && outcome.timestamp.is_none() {
+                            any_phony_dep_ran = true;
+                        }
+                        if let Some(ts) = outcome.timestamp {
+                            max_dep_ts = Some(match max_dep_ts {
+                                Some(current) if current >= ts => current,
+                                _ => ts,
+                            });
+                        }
+                    }
+                    PlanDep::External(dep_name) => {
+                        if let Some(ts) = plugin::resolve_timestamp(dep_name, cwd)? {
+                            max_dep_ts = Some(match max_dep_ts {
+                                Some(current) if current >= ts => current,
+                                _ => ts,
+                            });
+                        } else {
+                            return Err(format!("Dependency '{}' not found", dep_name));
+                        }
+                    }
+                }
+            }
+        }
+
+        let outcome = run_single_task(task, max_dep_ts, any_phony_dep_ran, cwd)?;
+        outcomes.insert(idx, outcome);
+    }
+
+    Ok(outcomes[&root_idx])
+}
+
+fn run_single_task(
+    task: &Task,
+    max_dep_ts: Option<SystemTime>,
+    any_phony_dep_ran: bool,
+    cwd: &Path,
+) -> Result<ExecutionOutcome, String> {
     let is_plugin_target = plugin::parse_plugin_uri(&task.target).is_some();
     let target_ts = plugin::resolve_timestamp(&task.target, cwd)?;
 
@@ -121,11 +253,15 @@ fn execute_task_in(
 }
 
 fn build_task(taskentries: Pairs<Rule>) -> Task {
-    let mut task = Task{target: String::from(""), _deps: vec![], dependencies:vec![], steps:vec![]};
+    let mut task = Task {
+        target: String::from(""),
+        deps: vec![],
+        steps: vec![],
+    };
     for entry in taskentries {
         match entry.as_rule() {
             Rule::target    => task.target=entry.as_str().into(),
-            Rule::dependent => task._deps.push(entry.into_inner().next().unwrap().as_str().into()),
+            Rule::dependent => task.deps.push(entry.into_inner().next().unwrap().as_str().into()),
             Rule::action    => task.steps.push(entry.as_str().trim().into()),
             _ => unreachable!()
         }
@@ -161,7 +297,7 @@ fn collect_referenced_schemes(tasks: &[Task]) -> std::collections::BTreeSet<Stri
         if let Some((scheme, _)) = plugin::parse_plugin_uri(&task.target) {
             schemes.insert(scheme.to_string());
         }
-        for dep in &task._deps {
+        for dep in &task.deps {
             if let Some((scheme, _)) = plugin::parse_plugin_uri(dep) {
                 schemes.insert(scheme.to_string());
             }
@@ -242,7 +378,7 @@ fn main() {
         };
 
         if let Some(task) = task {
-            if let Err(e) = execute_task(task.clone(), &tasks) {
+            if let Err(e) = execute_task(&task.target, &tasks) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
@@ -293,7 +429,7 @@ mod tests {
         let task = file.next().unwrap();
         let actual = build_task(task.into_inner());
         assert_eq!(actual.target, String::from("target1"));
-        assert_eq!(actual._deps, vec![String::from("dep1")]);
+        assert_eq!(actual.deps, vec![String::from("dep1")]);
         assert_eq!(actual.steps, vec![String::from("step one"), String::from("step two")]);
     }
 
@@ -305,7 +441,7 @@ mod tests {
 
         let task = file.next().unwrap();
         let task = build_task(task.into_inner());
-        let result = execute_task(task, &vec![]);
+        let result = execute_task(&task.target, std::slice::from_ref(&task));
         assert!(result.is_err());
         let error = result.unwrap_err();
         assert!(error.contains("Command failed with exit code: 1"));
@@ -329,7 +465,7 @@ mod tests {
         }).collect();
 
         let main_task = tasks.iter().find(|t| t.target == "main").unwrap();
-        let result = execute_task(main_task.clone(), &tasks);
+        let result = execute_task(&main_task.target, &tasks);
         assert!(result.is_ok());
     }
 
@@ -352,10 +488,10 @@ mod tests {
 
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].target, "target1");
-        assert_eq!(tasks[0]._deps, vec!["dep1".to_string()]);
+        assert_eq!(tasks[0].deps, vec!["dep1".to_string()]);
         assert_eq!(tasks[0].steps, vec!["echo \"hello world\"".to_string(), "echo hello world".to_string()]);
         assert_eq!(tasks[1].target, "target2");
-        assert_eq!(tasks[1]._deps, Vec::<String>::new());
+        assert_eq!(tasks[1].deps, Vec::<String>::new());
         assert_eq!(tasks[1].steps, vec!["echo \"test\"".to_string(), "echo test".to_string()]);
     }
 
@@ -432,24 +568,24 @@ mod tests {
 
         assert_eq!(tasks.len(), 6);
         assert_eq!(tasks[0].target, "docker://myapp:latest");
-        assert_eq!(tasks[0]._deps, vec!["Dockerfile", "src/"]);
+        assert_eq!(tasks[0].deps, vec!["Dockerfile", "src/"]);
 
         assert_eq!(tasks[1].target, "docker://localhost:5000/org/app:v1.2");
-        assert_eq!(tasks[1]._deps, vec!["src/main.rs"]);
+        assert_eq!(tasks[1].deps, vec!["src/main.rs"]);
 
         assert_eq!(tasks[2].target, "oci://ghcr.io/nkijak/myapp:v1.2");
-        assert_eq!(tasks[2]._deps, vec!["docker://myapp:latest"]);
+        assert_eq!(tasks[2].deps, vec!["docker://myapp:latest"]);
         assert_eq!(tasks[2].steps.len(), 2);
 
         assert_eq!(tasks[3].target, "docker://base:latest");
-        assert!(tasks[3]._deps.is_empty());
+        assert!(tasks[3].deps.is_empty());
 
         assert_eq!(tasks[4].target, "docker://opt:latest?platform=linux/amd64");
-        assert!(tasks[4]._deps.is_empty());
+        assert!(tasks[4].deps.is_empty());
 
         assert_eq!(tasks[5].target, "test");
         assert_eq!(
-            tasks[5]._deps,
+            tasks[5].deps,
             vec!["docker://myapp:latest", "docker://base:latest"]
         );
     }
@@ -646,20 +782,20 @@ oci://ghcr.io/nkijak/myapp:v1: docker://myapp:latest
 
         // 1. Both missing -> builds (ts=4102444800) and pushes
         fs::write(cwd.join(".state/next_ts"), "4102444800\n").unwrap();
-        let outcome = execute_task_in(oci_task.clone(), &tasks, cwd).unwrap();
+        let outcome = execute_task_in(&oci_task.target, &tasks, cwd).unwrap();
         assert!(outcome.ran);
         assert_eq!(fs::read_to_string(cwd.join("build.log")).unwrap(), "build\n");
         assert_eq!(fs::read_to_string(cwd.join("push.log")).unwrap(), "push\n");
 
         // 2. Both fresh (local == remote, local > file mtimes) -> skips both
-        let outcome = execute_task_in(oci_task.clone(), &tasks, cwd).unwrap();
+        let outcome = execute_task_in(&oci_task.target, &tasks, cwd).unwrap();
         assert!(!outcome.ran);
         assert_eq!(fs::read_to_string(cwd.join("build.log")).unwrap(), "build\n");
         assert_eq!(fs::read_to_string(cwd.join("push.log")).unwrap(), "push\n");
 
         // 3. Stale local image rebuilt with identical timestamp (cache hit) -> build runs, push skipped
         fs::write(cwd.join(".state/docker_myapp_latest"), "1000\n").unwrap();
-        let outcome = execute_task_in(oci_task.clone(), &tasks, cwd).unwrap();
+        let outcome = execute_task_in(&oci_task.target, &tasks, cwd).unwrap();
         assert!(!outcome.ran);
         assert_eq!(
             fs::read_to_string(cwd.join("build.log")).unwrap(),
@@ -670,7 +806,7 @@ oci://ghcr.io/nkijak/myapp:v1: docker://myapp:latest
         // 4. Stale local image rebuilt with newer timestamp (4102444900) -> builds and pushes
         fs::write(cwd.join(".state/docker_myapp_latest"), "1000\n").unwrap();
         fs::write(cwd.join(".state/next_ts"), "4102444900\n").unwrap();
-        let outcome = execute_task_in(oci_task.clone(), &tasks, cwd).unwrap();
+        let outcome = execute_task_in(&oci_task.target, &tasks, cwd).unwrap();
         assert!(outcome.ran);
         assert_eq!(
             fs::read_to_string(cwd.join("build.log")).unwrap(),
@@ -683,7 +819,7 @@ oci://ghcr.io/nkijak/myapp:v1: docker://myapp:latest
 
         // 5. Local image newer than remote -> skips build, runs push
         fs::write(cwd.join(".state/oci_ghcr.io_nkijak_myapp_v1"), "4102444850\n").unwrap();
-        let outcome = execute_task_in(oci_task.clone(), &tasks, cwd).unwrap();
+        let outcome = execute_task_in(&oci_task.target, &tasks, cwd).unwrap();
         assert!(outcome.ran);
         assert_eq!(
             fs::read_to_string(cwd.join("build.log")).unwrap(),
@@ -703,22 +839,20 @@ oci://ghcr.io/nkijak/myapp:v1: docker://myapp:latest
         // Missing plugin executable
         let task = Task {
             target: "nosuchscheme://item:1".into(),
-            _deps: vec![],
-            dependencies: vec![],
+            deps: vec![],
             steps: vec!["echo should not run".into()],
         };
-        let err = execute_task_in(task, &[], cwd).unwrap_err();
+        let err = execute_task_in(&task.target, std::slice::from_ref(&task), cwd).unwrap_err();
         assert!(err.contains("must-nosuchscheme"), "got: {}", err);
 
         // Installed plugin reports dependency missing and no rule exists for it
         write_executable(&cwd.join(".must/plugins/must-docker"), "#!/bin/sh\nexit 0\n");
         let task = Task {
             target: "run".into(),
-            _deps: vec!["docker://absent:latest".into()],
-            dependencies: vec![],
+            deps: vec!["docker://absent:latest".into()],
             steps: vec!["echo should not run".into()],
         };
-        let err = execute_task_in(task, &[], cwd).unwrap_err();
+        let err = execute_task_in(&task.target, std::slice::from_ref(&task), cwd).unwrap_err();
         assert!(
             err.contains("Dependency 'docker://absent:latest' not found"),
             "got: {}",
@@ -805,5 +939,179 @@ oci://ghcr.io/nkijak/myapp:v1: docker://myapp:latest
 
         let schemes: Vec<String> = collect_referenced_schemes(&tasks).into_iter().collect();
         assert_eq!(schemes, vec!["docker".to_string(), "oci".to_string()]);
+    }
+
+    #[test]
+    fn builds_run_plan_for_diamond_dependencies_without_duplicates() {
+        let testfile =
+            fs::read_to_string("tests/fixtures/dependencies.must").expect("couldnt find test file");
+        let parsed = Pestfile::parse(Rule::must, &testfile).expect("unsuccessful parse");
+        let tasks = parse_tasks(parsed);
+        let root_idx = tasks.iter().position(|t| t.target == "main").unwrap();
+
+        let plan = build_run_plan(root_idx, &tasks).unwrap();
+        let ordered_names: Vec<&str> = plan
+            .order
+            .iter()
+            .map(|&idx| tasks[idx].target.as_str())
+            .collect();
+        assert_eq!(ordered_names, vec!["dep1", "dep2", "main"]);
+    }
+
+    #[test]
+    fn executes_diamond_dependency_once_in_order() {
+        let tmp = TempDir::new("diamond");
+        let cwd = tmp.path();
+        let mustfile = r#"
+dep1:
+    echo dep1 >> order.log
+
+dep2: dep1
+    echo dep2 >> order.log
+
+main: dep1 dep2
+    echo main >> order.log
+"#;
+        let parsed = Pestfile::parse(Rule::must, mustfile).expect("parse failed");
+        let tasks = parse_tasks(parsed);
+
+        execute_task_in("main", &tasks, cwd).unwrap();
+        assert_eq!(
+            fs::read_to_string(cwd.join("order.log")).unwrap(),
+            "dep1\ndep2\nmain\n"
+        );
+    }
+
+    #[test]
+    fn executes_multi_branch_dependencies_left_to_right_post_order() {
+        let tmp = TempDir::new("multibranch");
+        let cwd = tmp.path();
+        let mustfile = r#"
+a1:
+    echo a1 >> order.log
+
+a: a1
+    echo a >> order.log
+
+b1:
+    echo b1 >> order.log
+
+b: b1
+    echo b >> order.log
+
+root: a b
+    echo root >> order.log
+"#;
+        let parsed = Pestfile::parse(Rule::must, mustfile).expect("parse failed");
+        let tasks = parse_tasks(parsed);
+
+        let root_idx = tasks.iter().position(|t| t.target == "root").unwrap();
+        let plan = build_run_plan(root_idx, &tasks).unwrap();
+        let ordered_names: Vec<&str> = plan
+            .order
+            .iter()
+            .map(|&idx| tasks[idx].target.as_str())
+            .collect();
+        assert_eq!(ordered_names, vec!["a1", "a", "b1", "b", "root"]);
+
+        execute_task_in("root", &tasks, cwd).unwrap();
+        assert_eq!(
+            fs::read_to_string(cwd.join("order.log")).unwrap(),
+            "a1\na\nb1\nb\nroot\n"
+        );
+    }
+
+    #[test]
+    fn detects_direct_and_indirect_circular_dependencies_before_running() {
+        let tmp = TempDir::new("cycles");
+        let cwd = tmp.path();
+
+        // Direct self-cycle
+        let self_cycle = r#"
+a: a
+    echo should_not_run >> ran.log
+"#;
+        let tasks = parse_tasks(Pestfile::parse(Rule::must, self_cycle).unwrap());
+        let err = execute_task_in("a", &tasks, cwd).unwrap_err();
+        assert!(
+            err.contains("Circular dependency detected: a -> a"),
+            "got: {}",
+            err
+        );
+        assert!(!cwd.join("ran.log").exists());
+
+        // Indirect cycle with a valid earlier sibling that must NOT run
+        let indirect_cycle = r#"
+ok:
+    echo ok >> ran.log
+
+root: ok a
+    echo root >> ran.log
+
+a: b
+    echo a >> ran.log
+
+b: c
+    echo b >> ran.log
+
+c: a
+    echo c >> ran.log
+"#;
+        let tasks = parse_tasks(Pestfile::parse(Rule::must, indirect_cycle).unwrap());
+        let err = execute_task_in("root", &tasks, cwd).unwrap_err();
+        assert!(
+            err.contains("Circular dependency detected: a -> b -> c -> a"),
+            "got: {}",
+            err
+        );
+        assert!(!cwd.join("ran.log").exists());
+    }
+
+    #[test]
+    fn ignores_cycles_unreachable_from_requested_target() {
+        let tmp = TempDir::new("unreachablecycle");
+        let cwd = tmp.path();
+        let mustfile = r#"
+ok:
+    echo ok >> ran.log
+
+bad_a: bad_b
+    echo bad_a >> ran.log
+
+bad_b: bad_a
+    echo bad_b >> ran.log
+"#;
+        let tasks = parse_tasks(Pestfile::parse(Rule::must, mustfile).unwrap());
+        execute_task_in("ok", &tasks, cwd).unwrap();
+        assert_eq!(fs::read_to_string(cwd.join("ran.log")).unwrap(), "ok\n");
+    }
+
+    #[test]
+    fn records_external_dependencies_in_run_plan() {
+        let testfile =
+            fs::read_to_string("tests/fixtures/plugins.must").expect("couldnt find test file");
+        let tasks = parse_tasks(Pestfile::parse(Rule::must, &testfile).unwrap());
+        let oci_idx = tasks
+            .iter()
+            .position(|t| t.target == "oci://ghcr.io/nkijak/myapp:v1.2")
+            .unwrap();
+        let docker_idx = tasks
+            .iter()
+            .position(|t| t.target == "docker://myapp:latest")
+            .unwrap();
+
+        let plan = build_run_plan(oci_idx, &tasks).unwrap();
+        assert_eq!(plan.order, vec![docker_idx, oci_idx]);
+        assert_eq!(
+            plan.deps_by_task.get(&oci_idx).unwrap(),
+            &vec![PlanDep::Task(docker_idx)]
+        );
+        assert_eq!(
+            plan.deps_by_task.get(&docker_idx).unwrap(),
+            &vec![
+                PlanDep::External("Dockerfile".to_string()),
+                PlanDep::External("src/".to_string()),
+            ]
+        );
     }
 }
