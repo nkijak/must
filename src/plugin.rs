@@ -77,15 +77,47 @@ pub fn find_plugin_in(
     None
 }
 
-/// Result of scanning a single plugin search directory.
+/// Where a plugin scan looked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginLocation {
+    Dir(PathBuf),
+    Path,
+}
+
+/// Result of scanning a plugin search location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginDirScan {
-    pub dir: PathBuf,
-    /// Executable `must-<scheme>` plugins found in this directory, sorted by scheme.
+    pub location: PluginLocation,
+    /// Executable `must-<scheme>` plugins found in this location, sorted by scheme.
     pub plugins: Vec<(String, PathBuf)>,
 }
 
-/// Scan every plugin search directory in priority order.
+fn scan_dir_into(dir: &Path, found: &mut BTreeMap<String, PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("must-") else {
+            continue;
+        };
+        let Some(scheme) = rest.strip_suffix(std::env::consts::EXE_SUFFIX) else {
+            continue;
+        };
+        if !is_valid_scheme(scheme) {
+            continue;
+        }
+        let path = entry.path();
+        if is_executable(&path) {
+            found.entry(scheme.to_string()).or_insert(path);
+        }
+    }
+}
+
+/// Scan every plugin search location in priority order, grouping all `PATH`
+/// directories into a single `PluginLocation::Path` entry.
 pub fn scan_plugin_dirs(cwd: &Path) -> Vec<PluginDirScan> {
     let cfg = config_plugins_dir();
     let path_env = std::env::var_os("PATH");
@@ -97,36 +129,37 @@ pub fn scan_plugin_dirs_in(
     config_plugins_dir: Option<&Path>,
     path_env: Option<&OsStr>,
 ) -> Vec<PluginDirScan> {
-    plugin_search_dirs(cwd, config_plugins_dir, path_env)
-        .into_iter()
-        .map(|dir| {
-            let mut found = BTreeMap::new();
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let Ok(name) = entry.file_name().into_string() else {
-                        continue;
-                    };
-                    let Some(rest) = name.strip_prefix("must-") else {
-                        continue;
-                    };
-                    let Some(scheme) = rest.strip_suffix(std::env::consts::EXE_SUFFIX) else {
-                        continue;
-                    };
-                    if !is_valid_scheme(scheme) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if is_executable(&path) {
-                        found.insert(scheme.to_string(), path);
-                    }
-                }
-            }
-            PluginDirScan {
-                dir,
-                plugins: found.into_iter().collect(),
-            }
-        })
-        .collect()
+    let mut scans = Vec::new();
+
+    let local_dir = cwd.join(".must").join("plugins");
+    let mut local_found = BTreeMap::new();
+    scan_dir_into(&local_dir, &mut local_found);
+    scans.push(PluginDirScan {
+        location: PluginLocation::Dir(local_dir),
+        plugins: local_found.into_iter().collect(),
+    });
+
+    if let Some(dir) = config_plugins_dir {
+        let mut cfg_found = BTreeMap::new();
+        scan_dir_into(dir, &mut cfg_found);
+        scans.push(PluginDirScan {
+            location: PluginLocation::Dir(dir.to_path_buf()),
+            plugins: cfg_found.into_iter().collect(),
+        });
+    }
+
+    let mut path_found = BTreeMap::new();
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            scan_dir_into(&dir, &mut path_found);
+        }
+    }
+    scans.push(PluginDirScan {
+        location: PluginLocation::Path,
+        plugins: path_found.into_iter().collect(),
+    });
+
+    scans
 }
 
 /// Discover all executable `must-<scheme>` plugins visible across the search directories.

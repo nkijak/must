@@ -184,7 +184,14 @@ fn main() {
 
         for scan in plugin::scan_plugin_dirs(&cwd) {
             if scan.plugins.is_empty() {
-                println!("no plugins found {}", scan.dir.display());
+                match scan.location {
+                    plugin::PluginLocation::Dir(dir) => {
+                        println!("no plugins found {}", dir.display());
+                    }
+                    plugin::PluginLocation::Path => {
+                        println!("no plugins found on PATH");
+                    }
+                }
             } else {
                 for (scheme, path) in scan.plugins {
                     if seen.insert(scheme.clone()) {

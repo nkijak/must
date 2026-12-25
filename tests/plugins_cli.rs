@@ -112,16 +112,19 @@ fn cli_plugins_flag_lists_discovered_and_missing_plugins() {
         )
     );
 
-    // Empty environment prints "no plugins found <path>" for every search location
+    // Empty environment prints "no plugins found <path>" for dedicated dirs and once for PATH
     let empty_cwd = tmp.path().join("empty_repo");
-    let empty_bin = tmp.path().join("empty_bin");
+    let empty_bin_1 = tmp.path().join("empty_bin_1");
+    let empty_bin_2 = tmp.path().join("empty_bin_2");
     fs::create_dir_all(&empty_cwd).unwrap();
-    fs::create_dir_all(&empty_bin).unwrap();
+    fs::create_dir_all(&empty_bin_1).unwrap();
+    fs::create_dir_all(&empty_bin_2).unwrap();
+    let multi_path = std::env::join_paths([&empty_bin_1, &empty_bin_2]).unwrap();
     let output = Command::new(must_bin)
         .arg("-p")
         .current_dir(&empty_cwd)
         .env("XDG_CONFIG_HOME", &cfg)
-        .env("PATH", &empty_bin)
+        .env("PATH", multi_path)
         .output()
         .expect("failed to run must -p in empty env");
     assert!(output.status.success());
@@ -129,10 +132,9 @@ fn cli_plugins_flag_lists_discovered_and_missing_plugins() {
     assert_eq!(
         stdout,
         format!(
-            "no plugins found {}\nno plugins found {}\nno plugins found {}\n",
+            "no plugins found {}\nno plugins found {}\nno plugins found on PATH\n",
             empty_cwd.join(".must/plugins").display(),
-            cfg_plugins.display(),
-            empty_bin.display()
+            cfg_plugins.display()
         )
     );
 }
