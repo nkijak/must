@@ -7,5 +7,8 @@ pub struct Args {
     #[clap(short,long)]
     pub targets: bool,
 
+    #[clap(short, long)]
+    pub plugins: bool,
+
     pub command: Option<String>
 }

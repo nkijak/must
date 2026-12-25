@@ -1,0 +1,18 @@
+docker://myapp:latest: Dockerfile src/
+    docker build -t myapp:latest .
+
+docker://localhost:5000/org/app:v1.2: src/main.rs
+    docker build -t localhost:5000/org/app:v1.2 .
+
+oci://ghcr.io/nkijak/myapp:v1.2: docker://myapp:latest # push image
+    docker tag myapp:latest ghcr.io/nkijak/myapp:v1.2
+    docker push ghcr.io/nkijak/myapp:v1.2
+
+docker://base:latest:
+    docker pull base:latest
+
+docker://opt:latest?platform=linux/amd64:#inline comment
+    docker build --platform linux/amd64 -t opt:latest .
+
+test: docker://myapp:latest  docker://base:latest
+    docker run --rm myapp:latest cargo test
